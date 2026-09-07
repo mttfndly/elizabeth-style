@@ -109,19 +109,26 @@ function analyse(html) {
   const out = { len: html.length, strategies: {}, via: null, items: [] };
   const tries = [['jsonld', fromJsonLd], ['nextdata', fromNextData], ['jsonscan', fromJsonScan], ['anchors', fromAnchors]];
 
+  const results = {};
   for (const [name, fn] of tries) {
-    let got;
     try {
-      got = order(usable(fn(html) || []));
+      results[name] = order(usable(fn(html) || []));
     } catch (e) {
       out.strategies[name] = 'error: ' + ((e && e.message) || e);
       continue;
     }
-    out.strategies[name] = got.length;
-    if (!out.via && got.length >= WANT) {
-      out.via = name;
-      out.items = got.slice(0, WANT).map(render);
-    }
+    out.strategies[name] = results[name].length;
+    if (!out.via && results[name].length >= WANT) out.via = name;
+  }
+
+  if (out.via) {
+    // The archive prints each post's date in the markup, and that is the
+    // publication date. The streamed payload's date fields are not uniform --
+    // some records carry only modification timestamps. So the printed date
+    // wins, and the payload is the fallback.
+    const shown = new Map();
+    for (const it of (results.anchors || [])) if (it.date) shown.set(it.url, it.date);
+    out.items = results[out.via].slice(0, WANT).map(it => render(it, shown.get(it.url) || null));
   }
   if (!out.via) out.fingerprint = fingerprint(html);
   return out;
@@ -139,13 +146,22 @@ function usable(list) {
   return out;
 }
 
-// Newest first when every item carries a readable date; document order otherwise.
+// The archive lists newest first, so document order is the most reliable signal
+// we have -- more reliable than guessing which of several date fields is the
+// publication date. Only sort when a strategy hands back more posts than we
+// need and we therefore have to choose which are newest.
 function order(list) {
-  const stamped = list.map(it => ({ it, t: Date.parse(it.date || '') }));
-  if (stamped.length && stamped.every(s => !isNaN(s.t))) {
-    stamped.sort((a, b) => b.t - a.t);
-  }
+  if (list.length <= WANT) return list;
+  const stamped = list.map(it => ({ it, t: parseWhen(it.date) }));
+  if (stamped.every(s => !isNaN(s.t))) stamped.sort((a, b) => b.t - a.t);
   return stamped.map(s => s.it);
+}
+
+function parseWhen(d) {
+  if (!d) return NaN;
+  const raw = String(d).trim();
+  if (/^\d{9,13}$/.test(raw)) return raw.length <= 10 ? Number(raw) * 1000 : Number(raw);
+  return Date.parse(raw);
 }
 
 function fromJsonLd(html) {
@@ -235,8 +251,11 @@ function fromJsonScan(html) {
     const title = (w.match(/"(?:title|web_title|headline|name)"\s*:\s*"([^"]{4,300})"/) || [])[1];
     if (!title) continue;
     const img = (w.match(/"(?:thumbnail_url|thumbnail|image_url|cover_image|image)"\s*:\s*"(https?:\/\/[^"]+)"/) || [])[1];
-    const date = (w.match(/"(?:publish_date|published_at|displayed_date|scheduled_at|created_at)"\s*:\s*"?([^",}\]]+)"?/) || [])[1];
-    out.push({ url: ORIGIN + '/p/' + m[1], title, img: img || null, date: date || null });
+    const d = pickJsonDate(w);
+    out.push({
+      url: ORIGIN + '/p/' + m[1], title, img: img || null, date: d.value,
+      dateKey: d.key, dateKeys: (w.match(/"[a-z_]*(?:date|_at)"/g) || []).slice(0, 8),
+    });
   }
   return out;
 }
@@ -266,6 +285,32 @@ function record(s, at, span) {
     else if (c === '}') { depth--; if (depth === 0) return s.slice(open, i + 1); }
   }
   return null;
+}
+
+// Records carry several date-ish keys and the modification timestamps sort
+// first alphabetically and positionally. Ask for the publication date by name,
+// in priority order, instead of taking whichever appears first.
+const DATE_KEYS = ['publish_date', 'published_at', 'publish_at', 'displayed_date',
+                   'scheduled_at', 'post_date', 'date', 'created_at'];
+
+function pickJsonDate(w) {
+  for (const k of DATE_KEYS) {
+    const m = w.match(new RegExp('"' + k + '"\\s*:\\s*"?([^",}\\]]+)"?'));
+    const v = m && m[1] && m[1].trim();
+    if (v && v !== 'null' && v !== 'undefined') return { key: k, value: v };
+  }
+  return { key: null, value: null };
+}
+
+// The streamed payload gives the S3 origin. Rewrite it to the same resized CDN
+// URL the rest of the site uses, so the homepage does not pull full-size PNGs.
+const S3_ORIGIN = /^https?:\/\/beehiiv-images-production\.s3\.amazonaws\.com\/(uploads\/.+)$/;
+const CDN = 'https://media.beehiiv.com/cdn-cgi/image/fit=scale-down,format=auto,onerror=redirect,quality=80/';
+
+function cdnImage(u) {
+  if (!u) return null;
+  const m = String(u).match(S3_ORIGIN);
+  return m ? CDN + m[1] : u;
 }
 
 function beehiivImg(s) {
@@ -320,13 +365,21 @@ function fingerprint(html) {
 
 /* ----------------------------------------------------------------- render */
 
-function render(it) {
+function render(it, shownDate) {
+  const chosen = shownDate || it.date;
   return {
     url: it.url,
     title: titleCase(it.title),
-    date: formatDate(it.date) || '',
-    img: it.img,
-    raw: { title: it.title, date: it.date },
+    date: formatDate(chosen) || '',
+    img: cdnImage(it.img),
+    raw: {
+      title: it.title,
+      date: it.date,
+      dateKey: it.dateKey || null,
+      dateKeys: it.dateKeys || null,
+      dateShownOnPage: shownDate || null,
+      dateSource: shownDate ? 'page' : (it.dateKey || 'payload'),
+    },
   };
 }
 

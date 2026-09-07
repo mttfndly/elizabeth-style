@@ -26,7 +26,7 @@ export async function onRequest(context) {
   if (!home) return next();
 
   const resP = debug ? null : next();          // fetch the static page in parallel
-  const report = await load();
+  const report = await cached(context, debug);
 
   if (debug) {
     return new Response(JSON.stringify(report, null, 1), {
@@ -50,6 +50,41 @@ export async function onRequest(context) {
 
 /* ------------------------------------------------------------------ fetch */
 
+// Parsing ~700 KB costs real CPU, and the free tier allows 10 ms per request.
+// So cache the finished result at the edge, not just the archive fetch. The
+// debug view always recomputes, so it reflects the parser as it stands now.
+const CACHE_KEY = 'https://elizabeth.style/__latest-cache-v2';
+
+async function cached(context, debug) {
+  let store = null;
+  try { store = caches.default; } catch { store = null; }
+
+  if (store && !debug) {
+    try {
+      const hit = await store.match(new Request(CACHE_KEY));
+      if (hit) {
+        const j = await hit.json();
+        j.cached = true;
+        return j;
+      }
+    } catch { /* fall through and recompute */ }
+  }
+
+  const report = await load();
+  report.cached = false;
+
+  if (store && report.via) {
+    const body = new Response(JSON.stringify(report), {
+      headers: { 'content-type': 'application/json', 'cache-control': 'max-age=' + TTL },
+    });
+    try {
+      const put = store.put(new Request(CACHE_KEY), body);
+      if (context.waitUntil) context.waitUntil(put); else await put;
+    } catch { /* caching is an optimisation, never a requirement */ }
+  }
+  return report;
+}
+
 async function load() {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), BUDGET);
@@ -72,7 +107,7 @@ async function load() {
 
 function analyse(html) {
   const out = { len: html.length, strategies: {}, via: null, items: [] };
-  const tries = [['jsonld', fromJsonLd], ['nextdata', fromNextData], ['anchors', fromAnchors]];
+  const tries = [['jsonld', fromJsonLd], ['nextdata', fromNextData], ['jsonscan', fromJsonScan], ['anchors', fromAnchors]];
 
   for (const [name, fn] of tries) {
     let got;
@@ -164,11 +199,13 @@ function fromAnchors(html) {
     seen.add(path);
     // start just past the end of the opening <a ...> tag we matched inside
     const gt = body.indexOf('>', m.index);
-    const win = body.slice(gt < 0 ? m.index : gt + 1, (gt < 0 ? m.index : gt + 1) + 4000);
-    const img = (win.match(/<img[^>]+src=["']([^"']*media\.beehiiv\.com[^"']+)["']/i) || [])[1] || null;
-    const date = (win.match(/>\s*([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})\s*</)
-              || win.match(/datetime=["']([^"']+)["']/i) || [])[1] || null;
-    const text = win
+    const start = gt < 0 ? m.index : gt + 1;
+    const win = body.slice(start, start + 6000);
+    const pre = body.slice(Math.max(0, m.index - 2000), m.index);
+    // Any beehiiv CDN URL will do -- src, srcset, data-src, style, preload.
+    const img = beehiivImg(win) || beehiivImg(pre);
+    const date = pickDate(win) || pickDate(pre);
+    const text = (win + '\n' + pre)
       .replace(/<[^>]+>/g, '\n')
       .split('\n')
       .map(s => entities(s).trim())
@@ -184,16 +221,100 @@ function fromAnchors(html) {
   return out;
 }
 
+// Next.js app router streams its data as escaped JSON inside <script> tags
+// (self.__next_f.push). Un-escape, then pair each "slug" with the title,
+// thumbnail and date nearest to it.
+function fromJsonScan(html) {
+  const un = html.replace(/\\"/g, '"').replace(/\\u002[fF]/g, '/').replace(/\\\//g, '/');
+  const re = /"slug"\s*:\s*"([A-Za-z0-9._~-]{3,200})"/g;
+  const out = [];
+  let m;
+  while ((m = re.exec(un))) {
+    const w = record(un, m.index);
+    if (!w) continue;
+    const title = (w.match(/"(?:title|web_title|headline|name)"\s*:\s*"([^"]{4,300})"/) || [])[1];
+    if (!title) continue;
+    const img = (w.match(/"(?:thumbnail_url|thumbnail|image_url|cover_image|image)"\s*:\s*"(https?:\/\/[^"]+)"/) || [])[1];
+    const date = (w.match(/"(?:publish_date|published_at|displayed_date|scheduled_at|created_at)"\s*:\s*"?([^",}\]]+)"?/) || [])[1];
+    out.push({ url: ORIGIN + '/p/' + m[1], title, img: img || null, date: date || null });
+  }
+  return out;
+}
+
+// Slice out just the JSON object containing position `at`, so a record with no
+// title of its own cannot borrow the neighbouring record's. Bounded, because
+// this runs against ~700 KB of payload. `at` is the opening quote of the "slug"
+// key, so scanning from at-1 with inStr=false gives the right parity.
+function record(s, at, span) {
+  span = span || 3000;
+  const lo = Math.max(0, at - span), hi = Math.min(s.length, at + span);
+  let depth = 0, open = -1, inStr = false;
+  for (let i = at - 1; i >= lo; i--) {
+    const c = s[i];
+    if (c === '"' && s[i - 1] !== '\\') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (c === '}') depth++;
+    else if (c === '{') { if (depth === 0) { open = i; break; } depth--; }
+  }
+  if (open < 0) return null;
+  depth = 0; inStr = false;
+  for (let i = open; i < hi; i++) {
+    const c = s[i];
+    if (c === '"' && s[i - 1] !== '\\') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) return s.slice(open, i + 1); }
+  }
+  return null;
+}
+
+function beehiivImg(s) {
+  const m = s.match(/https?:\/\/media\.beehiiv\.com\/[^"'\s\\)>]+/);
+  return m ? entities(m[0]) : null;
+}
+
+function pickDate(s) {
+  const m = s.match(/>\s*([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})\s*</)
+        || s.match(/datetime=["']([^"']+)["']/i)
+        || s.match(/>\s*(\d{1,2}\s+[A-Z][a-z]+\s+\d{4})\s*</);
+  return m ? m[1] : null;
+}
+
 // Only reached when every strategy failed. Short strings, safe to eyeball.
 function fingerprint(html) {
   const i = html.search(/href=["'](?:https?:\/\/theedit\.elizabeth\.style)?\/p\//);
+  const near = i < 0 ? '' : html.slice(Math.max(0, i - 2000), i + 4000);
+  const ld = (html.match(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i) || [])[1] || '';
+  let ldShape = null;
+  try {
+    const o = JSON.parse(ld.trim());
+    ldShape = { type: o['@type'] || null, keys: Object.keys(o).slice(0, 20) };
+  } catch { ldShape = ld ? 'unparseable, ' + ld.length + ' chars' : null; }
+
+  // What did the anchor scan actually see for the first few links?
+  let sample = [];
+  try {
+    sample = fromAnchors(html).slice(0, 3).map(x => ({
+      url: x.url, title: x.title, date: x.date, img: x.img ? x.img.slice(0, 90) : null,
+    }));
+  } catch (e) { sample = ['error: ' + ((e && e.message) || e)]; }
+
   return {
     hasNextData: /__NEXT_DATA__/.test(html),
+    nextFlight: (html.match(/__next_f/g) || []).length,
     ldJsonBlocks: (html.match(/application\/ld\+json/g) || []).length,
+    ldShape,
     pLinks: (html.match(/\/p\/[A-Za-z0-9._~-]+/g) || []).length,
     beehiivImages: (html.match(/media\.beehiiv\.com/g) || []).length,
-    tagsNearFirstLink: i < 0 ? [] : (html.slice(Math.max(0, i - 400), i + 900).match(/<[a-z][a-z0-9]*/gi) || []).slice(0, 40),
-    classesNearFirstLink: i < 0 ? [] : (html.slice(Math.max(0, i - 400), i + 900).match(/class=["'][^"']{0,80}["']/gi) || []).slice(0, 12),
+    imgTags: (html.match(/<img\b/gi) || []).length,
+    srcset: (html.match(/srcset=/gi) || []).length,
+    dataSrc: (html.match(/data-src=/gi) || []).length,
+    escapedSlugKeys: (html.match(/\\"slug\\"/g) || []).length,
+    plainSlugKeys: (html.match(/"slug"\s*:/g) || []).length,
+    anchorSample: sample,
+    // Raw markup around the first post link. This is what a parser has to work
+    // with; everything above is just a summary of it.
+    raw: near.slice(0, 3500),
   };
 }
 
@@ -238,9 +359,15 @@ function titleCase(s) {
 }
 
 function formatDate(d) {
-  if (!d) return null;
-  const t = Date.parse(d);
-  if (isNaN(t)) return String(d);
+  if (d === null || d === undefined || d === '') return null;
+  const raw = String(d).trim();
+  let t;
+  if (/^\d{9,13}$/.test(raw)) {
+    t = raw.length <= 10 ? Number(raw) * 1000 : Number(raw);   // unix seconds or ms
+  } else {
+    t = Date.parse(raw);
+  }
+  if (isNaN(t)) return raw;
   try {
     return new Intl.DateTimeFormat('en-AU',
       { timeZone: TZ, day: 'numeric', month: 'long', year: 'numeric' }).format(new Date(t));

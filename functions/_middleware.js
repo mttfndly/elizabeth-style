@@ -248,8 +248,11 @@ function fromJsonScan(html) {
   while ((m = re.exec(un))) {
     const w = record(un, m.index);
     if (!w) continue;
-    const title = (w.match(/"(?:title|web_title|headline|name)"\s*:\s*"([^"]{4,300})"/) || [])[1];
-    if (!title) continue;
+    const rawTitle = (w.match(/"(?:title|web_title|headline|name)"\s*:\s*"([^"]{4,300})"/) || [])[1];
+    if (!rawTitle) continue;
+    // The flight payload is JSON inside a JS string, so "&" arrives as \u0026 (sometimes
+    // with the backslash itself escaped). Decode it, or the card prints "\u0026" verbatim.
+    const title = uDecode(rawTitle);
     const img = (w.match(/"(?:thumbnail_url|thumbnail|image_url|cover_image|image)"\s*:\s*"(https?:\/\/[^"]+)"/) || [])[1];
     const d = pickJsonDate(w);
     out.push({
@@ -264,6 +267,10 @@ function fromJsonScan(html) {
 // title of its own cannot borrow the neighbouring record's. Bounded, because
 // this runs against ~700 KB of payload. `at` is the opening quote of the "slug"
 // key, so scanning from at-1 with inStr=false gives the right parity.
+function uDecode(s) {
+  return s.replace(/\\+u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
 function record(s, at, span) {
   span = span || 3000;
   const lo = Math.max(0, at - span), hi = Math.min(s.length, at + span);
